@@ -206,7 +206,7 @@ OSVPY_API int osvpy_open(
         h->blendParams.useOcclusionMask = true;
 
         osv::video::DecoderOptions decOpt;
-        decOpt.hw = osv::video::HwAccel::None;
+        decOpt.hw = osv::video::HwAccel::Auto;
         decOpt.threads = threads;
         auto readerRes = osv::video::DualStreamReader::open(input, h->format, decOpt);
         if (!readerRes.ok()) {
