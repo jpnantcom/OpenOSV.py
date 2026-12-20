@@ -24,6 +24,7 @@
 #if defined(OSV_HAVE_OPENCL)
 #  include "osv/render/OpenClRenderer.h"
 #endif
+#include "osv/video/Decoder.h"
 #include "osv/video/DualStreamReader.h"
 
 #include <algorithm>
@@ -63,6 +64,71 @@ inline uint8_t f32_to_u8(float v) noexcept {
     if (!(v > 0.0f)) return 0u;
     if (v >= 1.0f) return 255u;
     return static_cast<uint8_t>(v * 255.0f + 0.5f);
+}
+
+
+// Fast BT.709 YCbCr 4:2:0 (10-bit PlanarFrame16 scale) -> letterboxed RGBA8.
+void convert_planar16_to_rgba8_fit(
+    const osv::video::PlanarFrame16& f,
+    int out_w,
+    int out_h,
+    uint8_t* out_rgba8) {
+    const int src_w = static_cast<int>(f.width);
+    const int src_h = static_cast<int>(f.height);
+    const size_t out_bytes = static_cast<size_t>(out_w) * static_cast<size_t>(out_h) * 4u;
+    std::memset(out_rgba8, 0, out_bytes);
+    for (int y = 0; y < out_h; ++y) {
+        uint8_t* row = out_rgba8 + static_cast<size_t>(y) * static_cast<size_t>(out_w) * 4u;
+        for (int x = 0; x < out_w; ++x) {
+            row[x * 4 + 3] = 255u;
+        }
+    }
+    if (src_w <= 0 || src_h <= 0 || !f.valid()) return;
+
+    const double sx = static_cast<double>(out_w) / static_cast<double>(src_w);
+    const double sy = static_cast<double>(out_h) / static_cast<double>(src_h);
+    const double scale = std::min(sx, sy);
+    const int draw_w = std::max(1, std::min(out_w, static_cast<int>(std::lround(src_w * scale))));
+    const int draw_h = std::max(1, std::min(out_h, static_cast<int>(std::lround(src_h * scale))));
+    const int off_x = (out_w - draw_w) / 2;
+    const int off_y = (out_h - draw_h) / 2;
+
+    const bool narrow = f.narrowRange;
+    const float inv_y = narrow ? (1.0f / 876.0f) : (1.0f / 1023.0f);
+    const float inv_c = narrow ? (1.0f / 896.0f) : (1.0f / 1023.0f);
+    const float y_off = narrow ? 64.0f : 0.0f;
+
+    const uint32_t max_cx = f.chromaW > 0 ? f.chromaW - 1u : 0u;
+    const uint32_t max_cy = f.chromaH > 0 ? f.chromaH - 1u : 0u;
+
+    for (int dy = 0; dy < draw_h; ++dy) {
+        const uint32_t py = std::min(
+            static_cast<uint32_t>(src_h - 1),
+            static_cast<uint32_t>((static_cast<double>(dy) + 0.5) * src_h / draw_h));
+        const uint32_t cy = std::min(max_cy, py >> 1);
+        uint8_t* dst_row = out_rgba8 + (static_cast<size_t>(off_y + dy) * static_cast<size_t>(out_w) + static_cast<size_t>(off_x)) * 4u;
+
+        for (int dx = 0; dx < draw_w; ++dx) {
+            const uint32_t px = std::min(
+                static_cast<uint32_t>(src_w - 1),
+                static_cast<uint32_t>((static_cast<double>(dx) + 0.5) * src_w / draw_w));
+            const uint32_t cx = std::min(max_cx, px >> 1);
+
+            const float Y = (static_cast<float>(f.luma(px, py)) - y_off) * inv_y;
+            const float Cb = (static_cast<float>(f.chroma(1, cx, cy)) - 512.0f) * inv_c;
+            const float Cr = (static_cast<float>(f.chroma(2, cx, cy)) - 512.0f) * inv_c;
+
+            // BT.709 limited/full range matrix
+            const float r = Y + 1.5748f * Cr;
+            const float g = Y - 0.187324f * Cb - 0.468124f * Cr;
+            const float b = Y + 1.8556f * Cb;
+
+            dst_row[dx * 4 + 0] = f32_to_u8(r);
+            dst_row[dx * 4 + 1] = f32_to_u8(g);
+            dst_row[dx * 4 + 2] = f32_to_u8(b);
+            dst_row[dx * 4 + 3] = 255u;
+        }
+    }
 }
 
 }  // namespace
@@ -112,6 +178,14 @@ struct osvpy_handle {
         }
         return osv::geom::stabilizationBodyFromWorld(wfb, stabParams, referenceAttitude, attitude->worldUp(), smoothed);
     }
+};
+
+struct osvpy_video_handle {
+    std::mutex mu;
+    osv::video::HevcStreamDecoder decoder;
+    bool hasCachedFrame = false;
+    uint32_t cachedFrameIndex = 0;
+    osv::video::PlanarFrame16 cachedFrame;
 };
 
 extern "C" {
@@ -408,6 +482,107 @@ OSVPY_API int osvpy_render_rgba8(
 }
 
 OSVPY_API void osvpy_close(osvpy_handle* h) {
+    delete h;
+}
+
+OSVPY_API int osvpy_video_open(
+    const char* path,
+    uint32_t track_id,
+    int threads,
+    osvpy_video_handle** out) {
+    if (!path || !*path || !out) {
+        set_error("osvpy_video_open: invalid path or null out pointer");
+        return -1;
+    }
+    *out = nullptr;
+
+    try {
+        const std::filesystem::path input = std::filesystem::u8path(path);
+        osv::video::DecoderOptions decOpt;
+        decOpt.hw = osv::video::HwAccel::Auto;
+        decOpt.threads = threads;
+        decOpt.shareHwDevice = true;
+        decOpt.deferFirstFrame = true;
+
+        const uint32_t tid = track_id > 0 ? track_id : 1u;
+        auto decRes = osv::video::HevcStreamDecoder::open(input, tid, decOpt);
+        if (!decRes.ok()) {
+            set_error("HevcStreamDecoder::open failed: " + decRes.error().message);
+            return -2;
+        }
+
+        auto h = std::make_unique<osvpy_video_handle>();
+        h->decoder = std::move(decRes.value());
+        *out = h.release();
+        return 0;
+    } catch (const std::exception& ex) {
+        set_error(std::string("osvpy_video_open exception: ") + ex.what());
+        return -99;
+    }
+}
+
+OSVPY_API int osvpy_video_get_info(osvpy_video_handle* h, osvpy_video_info* out) {
+    if (!h || !out) {
+        set_error("osvpy_video_get_info: null argument");
+        return -1;
+    }
+    std::lock_guard<std::mutex> lock(h->mu);
+    std::memset(out, 0, sizeof(*out));
+    out->frame_count = h->decoder.frameCount();
+    out->fps = h->decoder.fps();
+    out->width = h->decoder.width();
+    out->height = h->decoder.height();
+    copy_str(out->codec, sizeof(out->codec), h->decoder.codecName());
+    copy_str(out->hw_accel, sizeof(out->hw_accel), osv::video::hwAccelName(h->decoder.activeHw()));
+    return 0;
+}
+
+OSVPY_API int osvpy_video_read_rgba8(
+    osvpy_video_handle* h,
+    uint32_t frame_index,
+    int out_w,
+    int out_h,
+    uint8_t* out_rgba8,
+    size_t out_bytes) {
+    if (!h || !out_rgba8 || out_w <= 0 || out_h <= 0) {
+        set_error("osvpy_video_read_rgba8: invalid arguments");
+        return -1;
+    }
+    const size_t needed = static_cast<size_t>(out_w) * static_cast<size_t>(out_h) * 4u;
+    if (out_bytes < needed) {
+        set_error("osvpy_video_read_rgba8: output buffer too small");
+        return -2;
+    }
+
+    try {
+        std::lock_guard<std::mutex> lock(h->mu);
+        if (!h->decoder.isOpen()) {
+            set_error("osvpy_video_read_rgba8: handle not open");
+            return -3;
+        }
+        const uint32_t maxFrame = h->decoder.frameCount() > 0 ? h->decoder.frameCount() - 1u : 0u;
+        const uint32_t clampedFrame = std::min(frame_index, maxFrame);
+
+        if (!h->hasCachedFrame || h->cachedFrameIndex != clampedFrame) {
+            auto frameRes = h->decoder.decodeFrame(clampedFrame);
+            if (!frameRes.ok()) {
+                set_error("HevcStreamDecoder::decodeFrame failed: " + frameRes.error().message);
+                return -4;
+            }
+            h->cachedFrame = std::move(frameRes.value());
+            h->cachedFrameIndex = clampedFrame;
+            h->hasCachedFrame = true;
+        }
+
+        convert_planar16_to_rgba8_fit(h->cachedFrame, out_w, out_h, out_rgba8);
+        return 0;
+    } catch (const std::exception& ex) {
+        set_error(std::string("osvpy_video_read_rgba8 exception: ") + ex.what());
+        return -99;
+    }
+}
+
+OSVPY_API void osvpy_video_close(osvpy_video_handle* h) {
     delete h;
 }
 

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Thin ctypes wrapper around osvpy.dll for in-process OpenOSV rendering."""
+"""Thin ctypes wrapper around osvpy.dll for in-process OpenOSV rendering & flat video decoding."""
 from __future__ import annotations
 
 import ctypes
@@ -25,6 +25,17 @@ class _OsvpyInfo(ctypes.Structure):
     ]
 
 
+class _OsvpyVideoInfo(ctypes.Structure):
+    _fields_ = [
+        ("frame_count", ctypes.c_uint32),
+        ("fps", ctypes.c_double),
+        ("width", ctypes.c_uint32),
+        ("height", ctypes.c_uint32),
+        ("codec", ctypes.c_char * 32),
+        ("hw_accel", ctypes.c_char * 32),
+    ]
+
+
 @dataclass(frozen=True)
 class ClipInfo:
     frame_count: int
@@ -35,12 +46,24 @@ class ClipInfo:
     device: str
 
 
+@dataclass(frozen=True)
+class VideoInfo:
+    frame_count: int
+    fps: float
+    width: int
+    height: int
+    codec: str
+    hw_accel: str
+
+
 def find_osvpy_dll() -> Path:
     env_dll = os.environ.get("OSVPY_DLL")
     if env_dll and Path(env_dll).is_file():
         return Path(env_dll).resolve()
 
     candidates = [
+        Path(__file__).resolve().parent / "bin" / "osvpy.dll",
+        Path(__file__).resolve().parent / "osvpy.dll",
         Path(__file__).resolve().parent.parent / "build" / "vs18-opencl" / "bin" / "osvpy.dll",
         Path(__file__).resolve().parent.parent / "build" / "osvpy" / "osvpy.dll",
         Path(r"D:\Dev\NC\OpenOSV\build\vs18-opencl\bin\osvpy.dll"),
@@ -95,6 +118,31 @@ def _load_lib(dll_path: Path | None = None) -> ctypes.CDLL:
 
     lib.osvpy_close.argtypes = [ctypes.c_void_p]
     lib.osvpy_close.restype = None
+
+    if hasattr(lib, "osvpy_video_open"):
+        lib.osvpy_video_open.argtypes = [
+            ctypes.c_char_p,
+            ctypes.c_uint32,
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        lib.osvpy_video_open.restype = ctypes.c_int
+
+        lib.osvpy_video_get_info.argtypes = [ctypes.c_void_p, ctypes.POINTER(_OsvpyVideoInfo)]
+        lib.osvpy_video_get_info.restype = ctypes.c_int
+
+        lib.osvpy_video_read_rgba8.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+        ]
+        lib.osvpy_video_read_rgba8.restype = ctypes.c_int
+
+        lib.osvpy_video_close.argtypes = [ctypes.c_void_p]
+        lib.osvpy_video_close.restype = None
 
     lib.osvpy_last_error.argtypes = []
     lib.osvpy_last_error.restype = ctypes.c_char_p
@@ -235,3 +283,80 @@ class OsvClip:
                     fov=fov_range[0] + (fov_range[1] - fov_range[0]) * t,
                 ),
             )
+
+
+class OsvVideoClip:
+    """Open a flat MP4/MOV/LRF video once for hardware-accelerated in-process frame decoding."""
+
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        track_id: int = 1,
+        threads: int = 0,
+        dll_path: Path | None = None,
+    ) -> None:
+        self._lib = _load_lib(dll_path)
+        if not hasattr(self._lib, "osvpy_video_open"):
+            raise RuntimeError("Loaded osvpy.dll does not export osvpy_video_open; rebuild osvpy.dll")
+        self._handle = ctypes.c_void_p()
+        rc = self._lib.osvpy_video_open(
+            str(path).encode("utf-8"),
+            int(max(1, track_id)),
+            int(threads),
+            ctypes.byref(self._handle),
+        )
+        if rc != 0 or not self._handle.value:
+            err = (self._lib.osvpy_last_error() or b"unknown error").decode("utf-8", "replace")
+            raise RuntimeError(f"osvpy_video_open failed ({rc}): {err}")
+
+        raw_info = _OsvpyVideoInfo()
+        self._lib.osvpy_video_get_info(self._handle, ctypes.byref(raw_info))
+        self.info = VideoInfo(
+            frame_count=int(raw_info.frame_count),
+            fps=float(raw_info.fps),
+            width=int(raw_info.width),
+            height=int(raw_info.height),
+            codec=raw_info.codec.decode("utf-8", "replace"),
+            hw_accel=raw_info.hw_accel.decode("utf-8", "replace"),
+        )
+        self._buf: ctypes.Array[ctypes.c_ubyte] | None = None
+        self._buf_size = 0
+
+    def __enter__(self) -> "OsvVideoClip":
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if getattr(self, "_handle", None) and self._handle.value:
+            self._lib.osvpy_video_close(self._handle)
+            self._handle = ctypes.c_void_p()
+
+    def read_rgba_bytes(self, frame_index: int, width: int = 480, height: int = 270) -> bytes:
+        needed = int(width) * int(height) * 4
+        if self._buf is None or self._buf_size < needed:
+            self._buf = (ctypes.c_ubyte * needed)()
+            self._buf_size = needed
+        rc = self._lib.osvpy_video_read_rgba8(
+            self._handle,
+            int(max(0, frame_index)),
+            int(width),
+            int(height),
+            ctypes.byref(self._buf),
+            needed,
+        )
+        if rc != 0:
+            err = (self._lib.osvpy_last_error() or b"unknown error").decode("utf-8", "replace")
+            raise RuntimeError(f"osvpy_video_read_rgba8 failed ({rc}): {err}")
+        return bytes(memoryview(self._buf)[:needed])
+
+    def read_image(self, frame_index: int, width: int = 480, height: int = 270):
+        if Image is None:
+            raise RuntimeError("Pillow is required for read_image(); use read_rgba_bytes() instead")
+        data = self.read_rgba_bytes(frame_index, width, height)
+        return Image.frombytes("RGBA", (int(width), int(height)), data)
