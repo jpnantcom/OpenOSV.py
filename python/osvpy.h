@@ -20,6 +20,7 @@ extern "C" {
 #endif
 
 typedef struct osvpy_handle osvpy_handle;
+typedef struct osvpy_video_handle osvpy_video_handle;
 
 typedef struct osvpy_info {
     uint32_t frame_count;
@@ -29,6 +30,15 @@ typedef struct osvpy_info {
     char backend[32];
     char device[128];
 } osvpy_info;
+
+typedef struct osvpy_video_info {
+    uint32_t frame_count;
+    double fps;
+    uint32_t width;
+    uint32_t height;
+    char codec[32];
+    char hw_accel[32];
+} osvpy_video_info;
 
 /**
  * Open an .OSV or .LRF clip once for in-process frame rendering.
@@ -80,6 +90,48 @@ OSVPY_API int osvpy_render_rgba8(
  * Close the clip handle and release decoder/GPU resources.
  */
 OSVPY_API void osvpy_close(osvpy_handle* h);
+
+/**
+ * Open a plain MP4/MOV/LRF (or single track of an .OSV) for fast in-process
+ * hardware-accelerated decoding via OpenOSV's libavcodec decoder.
+ *
+ * @param path      UTF-8 path to video file.
+ * @param track_id  1-based track id / video stream index (default 1 if 0).
+ * @param threads   Worker thread count (0 = auto).
+ * @param out       Receives allocated handle on success.
+ * @return          0 on success, non-zero on error (check osvpy_last_error()).
+ */
+OSVPY_API int osvpy_video_open(
+    const char* path,
+    uint32_t track_id,
+    int threads,
+    osvpy_video_handle** out);
+
+/**
+ * Query basic metadata and active hardware decoder for an open flat video.
+ */
+OSVPY_API int osvpy_video_get_info(osvpy_video_handle* h, osvpy_video_info* out);
+
+/**
+ * Decode a single frame from a flat video and write BT.709 RGBA8 pixels scaled
+ * to fit `out_w x out_h` (aspect-preserved with black letterbox bars).
+ *
+ * @param out_rgba8  Caller buffer of at least out_w * out_h * 4 bytes.
+ * @param out_bytes  Byte capacity of out_rgba8.
+ * @return           0 on success, non-zero on error (check osvpy_last_error()).
+ */
+OSVPY_API int osvpy_video_read_rgba8(
+    osvpy_video_handle* h,
+    uint32_t frame_index,
+    int out_w,
+    int out_h,
+    uint8_t* out_rgba8,
+    size_t out_bytes);
+
+/**
+ * Close a flat video handle and release decoder resources.
+ */
+OSVPY_API void osvpy_video_close(osvpy_video_handle* h);
 
 /**
  * Return the last error message on the current thread (never null).
