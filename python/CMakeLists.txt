@@ -5,8 +5,15 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 set(OSV_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/..")
-set(OSV_BUILD "${OSV_ROOT}/build/vs18-opencl")
-set(OSV_VCPKG "${OSV_ROOT}/vcpkg_installed/x64-windows")
+if(WIN32)
+    set(_osv_build_default "${OSV_ROOT}/build/vs18-opencl")
+    set(_osv_vcpkg_default "${OSV_ROOT}/vcpkg_installed/x64-windows")
+else()
+    set(_osv_build_default "${OSV_ROOT}/build/linux-opencl")
+    set(_osv_vcpkg_default "${OSV_ROOT}/vcpkg_installed/x64-linux-openosv")
+endif()
+set(OSV_BUILD "${_osv_build_default}" CACHE PATH "OpenOSV build tree")
+set(OSV_VCPKG "${_osv_vcpkg_default}" CACHE PATH "vcpkg installed triplet tree")
 
 add_library(osvpy SHARED
     osvpy.cpp
@@ -37,7 +44,7 @@ target_link_directories(osvpy PRIVATE
     "${OSV_VCPKG}/lib"
 )
 
-target_link_libraries(osvpy PRIVATE
+set(OSVPY_OSV_LIBS
     osv_render
     osv_render_opencl
     osv_render_cpu
@@ -47,6 +54,8 @@ target_link_libraries(osvpy PRIVATE
     osv_meta
     osv_container
     osv_core
+)
+set(OSVPY_DEP_LIBS
     avcodec
     avformat
     avutil
@@ -57,3 +66,17 @@ target_link_libraries(osvpy PRIVATE
     miniz
     z
 )
+
+if(WIN32)
+    target_link_libraries(osvpy PRIVATE ${OSVPY_OSV_LIBS} ${OSVPY_DEP_LIBS})
+else()
+    string(REPLACE ";" "," _osv_group "${OSVPY_OSV_LIBS}")
+    target_link_libraries(osvpy PRIVATE "$<LINK_GROUP:RESCAN,${_osv_group}>" ${OSVPY_DEP_LIBS} ${CMAKE_DL_LIBS})
+    set_target_properties(osvpy PROPERTIES
+        CXX_VISIBILITY_PRESET hidden
+        VISIBILITY_INLINES_HIDDEN ON
+        BUILD_WITH_INSTALL_RPATH ON
+        INSTALL_RPATH "$ORIGIN"
+    )
+    target_link_options(osvpy PRIVATE -Wl,--exclude-libs,ALL -Wl,--no-undefined)
+endif()
