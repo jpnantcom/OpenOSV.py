@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Thin ctypes wrapper around osvpy.dll for in-process OpenOSV rendering & flat video decoding."""
+"""Thin ctypes wrapper around osvpy.dll / libosvpy.so for in-process OpenOSV rendering & flat video decoding."""
 from __future__ import annotations
 
 import ctypes
+import logging
 import os
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
@@ -56,23 +58,40 @@ class VideoInfo:
     hw_accel: str
 
 
+logger = logging.getLogger(__name__)
+
+LIB_NAME = "osvpy.dll" if sys.platform == "win32" else "libosvpy.so"
+
+
 def find_osvpy_dll() -> Path:
     env_dll = os.environ.get("OSVPY_DLL")
     if env_dll and Path(env_dll).is_file():
         return Path(env_dll).resolve()
 
-    candidates = [
-        Path(__file__).resolve().parent / "bin" / "osvpy.dll",
-        Path(__file__).resolve().parent / "osvpy.dll",
-        Path(__file__).resolve().parent.parent / "build" / "vs18-opencl" / "bin" / "osvpy.dll",
-        Path(__file__).resolve().parent.parent / "build" / "osvpy" / "osvpy.dll",
-        Path(r"D:\Dev\NC\OpenOSV\build\vs18-opencl\bin\osvpy.dll"),
-        Path(r"D:\Programs\OpenOSV\osvpy.dll"),
-    ]
+    here = Path(__file__).resolve().parent
+    if sys.platform == "win32":
+        candidates = [
+            here / "bin" / "osvpy.dll",
+            here / "osvpy.dll",
+            here.parent / "build" / "vs18-opencl" / "bin" / "osvpy.dll",
+            here.parent / "build" / "osvpy" / "osvpy.dll",
+            Path(r"D:\Dev\NC\OpenOSV\build\vs18-opencl\bin\osvpy.dll"),
+            Path(r"D:\Programs\OpenOSV\osvpy.dll"),
+        ]
+        hint = "build D:\\Dev\\NC\\OpenOSV\\python\\build_osvpy.ps1"
+    else:
+        candidates = [
+            here / "bin" / "linux" / LIB_NAME,
+            here / LIB_NAME,
+            here.parent / "build" / "osvpy-linux" / "bin" / LIB_NAME,
+        ]
+        hint = "build it with python/build_osvpy.sh from OpenOSV.py"
     for p in candidates:
         if p.is_file():
+            logger.debug("Found native library: %s", p)
             return p.resolve()
-    raise FileNotFoundError("osvpy.dll not found. Set OSVPY_DLL or build D:\\Dev\\NC\\OpenOSV\\python\\build_osvpy.ps1")
+    logger.debug("Native library not found in: %s", [str(p) for p in candidates])
+    raise FileNotFoundError(f"{LIB_NAME} not found. Set OSVPY_DLL or {hint}")
 
 
 _LIB: ctypes.CDLL | None = None
@@ -87,6 +106,7 @@ def _load_lib(dll_path: Path | None = None) -> ctypes.CDLL:
     path = dll_path.resolve() if dll_path else find_osvpy_dll()
     if hasattr(os, "add_dll_directory"):
         _DLL_DIRS.append(os.add_dll_directory(str(path.parent)))
+    logger.debug("Loading native library: %s", path)
     lib = ctypes.CDLL(str(path))
 
     lib.osvpy_open.argtypes = [
@@ -298,7 +318,7 @@ class OsvVideoClip:
     ) -> None:
         self._lib = _load_lib(dll_path)
         if not hasattr(self._lib, "osvpy_video_open"):
-            raise RuntimeError("Loaded osvpy.dll does not export osvpy_video_open; rebuild osvpy.dll")
+            raise RuntimeError(f"Loaded {LIB_NAME} does not export osvpy_video_open; rebuild {LIB_NAME}")
         self._handle = ctypes.c_void_p()
         rc = self._lib.osvpy_video_open(
             str(path).encode("utf-8"),
