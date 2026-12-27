@@ -1,0 +1,29 @@
+:root { --ink: #1a1a1a; --soft: #666; --line: #ddd; --page: #fff; --accent: #1a1a1a; font: 15px/1.4 system-ui, sans-serif; color: var(--ink); background: var(--page); }
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body { display: flex; flex-direction: column; }
+header, .row { display: flex; align-items: center; gap: 12px; padding: 8px 16px; }
+header { border-bottom: 1px solid var(--line); }
+#file { position: absolute; opacity: 0; width: 1px; height: 1px; }
+#file:focus-visible + #name { outline: 2px solid var(--accent); }
+#name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+button, .button, select { font: inherit; min-height: 40px; padding: 8px 14px; border: 1px solid var(--line); border-radius: 6px; background: var(--page); color: var(--ink); cursor: pointer; white-space: nowrap; }
+.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+button:disabled, select:disabled { opacity: .45; cursor: default; }
+main { flex: 1; min-height: 0; position: relative; display: flex; align-items: center; justify-content: center; background: #111; }
+#view { max-width: 100%; max-height: 100%; touch-action: none; cursor: grab; }
+#view:active { cursor: grabbing; }
+#view:focus-visible { outline: 2px solid #fff; outline-offset: -2px; }
+#message { position: absolute; margin: 16px; padding: 12px 16px; max-width: 480px; text-align: center; background: var(--page); border-radius: 6px; }
+#message:empty { display: none; }
+#message.error { color: #a40000; }
+#seek { flex: 1; min-width: 60px; }
+input[type=range] { accent-color: var(--accent); min-height: 32px; }
+label:has(select), label:has(#fov) { display: flex; align-items: center; gap: 8px; }
+output { font-variant-numeric: tabular-nums; white-space: nowrap; }
+#stats { color: var(--soft); margin-left: auto; }
+.options { flex-wrap: wrap; border-top: 1px solid var(--line); }
+@media (max-width: 600px) {
+  header, .row { padding: 8px 12px; gap: 8px; }
+  #stats { margin-left: 0; white-space: normal; }
+}

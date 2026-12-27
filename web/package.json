@@ -1,0 +1,14 @@
+{
+  "name": "osv-web",
+  "private": true,
+  "type": "module",
+  "exports": "./src/index.js",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "wasm": "scripts/build-wasm.sh"
+  },
+  "devDependencies": {
+    "vite": "^7.3.0"
+  }
+}

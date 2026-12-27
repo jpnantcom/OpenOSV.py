@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OSV viewer</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/src/page.css">
+</head>
+<body>
+<header>
+  <label class="button primary" for="file">Open video</label>
+  <input id="file" type="file" accept=".osv,.OSV,.lrf,.LRF,video/mp4">
+  <span id="name">No file open</span>
+</header>
+<main>
+  <canvas id="view" width="1280" height="720" tabindex="0" aria-label="360 video. Drag or use the arrow keys to look around."></canvas>
+  <p id="message" role="status">Open an .OSV or .LRF file from a DJI Osmo 360. It stays on this device.</p>
+</main>
+<footer>
+  <div class="row">
+    <button id="play" disabled>Play</button>
+    <input id="seek" type="range" min="0" max="1" step="0.001" value="0" disabled aria-label="Position">
+    <output id="clock">0:00.0 / 0:00.0</output>
+  </div>
+  <div class="row options">
+    <label>Steady <select id="stab" disabled>
+      <option value="off">Off</option>
+      <option value="horizon">Level horizon</option>
+      <option value="smooth">Smooth</option>
+      <option value="smooth-horizon">Smooth and level</option>
+      <option value="full">Locked</option>
+    </select></label>
+    <label>Colour <select id="color" disabled>
+      <option value="709">Normal</option>
+      <option value="dlogm">As recorded</option>
+    </select></label>
+    <label>Zoom <input id="fov" type="range" min="40" max="150" value="90" disabled></label>
+    <button id="reset" disabled>Look forward</button>
+    <output id="stats"></output>
+  </div>
+</footer>
+<script type="module" src="/src/page.js"></script>
+</body>
+</html>

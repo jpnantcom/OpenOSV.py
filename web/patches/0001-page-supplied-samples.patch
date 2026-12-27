@@ -1,0 +1,65 @@
+diff --git a/include/osv/container/OsvFile.h b/include/osv/container/OsvFile.h
+index 6127e26..86dda35 100644
+--- a/include/osv/container/OsvFile.h
++++ b/include/osv/container/OsvFile.h
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: Apache-2.0
+ // Copyright 2026 The OpenOSV Contributors
++// Modified for the web build: samples supplied by the page (putSample).
+ //
+ // OsvFile: an opened .OSV (or .LRF, or any ISO BMFF) file - the memory
+ // mapping plus the parsed MovieInfo.  Sample access returns spans that alias
+@@ -16,7 +17,9 @@
+ 
+ #include <cstdint>
+ #include <filesystem>
++#include <map>
+ #include <string>
++#include <utility>
+ #include <vector>
+ 
+ namespace osv {
+@@ -56,6 +59,11 @@ public:
+     /// Bytes of sample `index` (0-based) of track `trackId`, aliasing the mapping.
+     [[nodiscard]] Result<ByteSpan> sample(std::uint32_t trackId, std::uint32_t index) const;
+ 
++    void putSample(std::uint32_t trackId, std::uint32_t index, std::vector<std::uint8_t> bytes) {
++        m_samples[{trackId, index}] = std::move(bytes);
++    }
++    void dropSamples() { m_samples.clear(); }
++
+     /// Parse the nested movie stored in the trailing 'camd' box.  Its
+     /// `source` is the camd payload, so use readSample(camd, ...) to fetch
+     /// its samples.  NotFound when the file has no 'camd' box.
+@@ -77,6 +85,7 @@ private:
+     MappedFile m_file;
+     std::filesystem::path m_path;
+     MovieInfo m_movie;
++    std::map<std::pair<std::uint32_t, std::uint32_t>, std::vector<std::uint8_t>> m_samples;
+ };
+ 
+ }  // namespace osv
+diff --git a/src/osv/container/OsvFile.cpp b/src/osv/container/OsvFile.cpp
+index 0c52915..e2bbf77 100644
+--- a/src/osv/container/OsvFile.cpp
++++ b/src/osv/container/OsvFile.cpp
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: Apache-2.0
+ // Copyright 2026 The OpenOSV Contributors
++// Modified for the web build: samples supplied by the page (putSample).
+ //
+ // OsvFile: file mapping + parsed movie.  The parser proper is in
+ // MovieParser.cpp (OsvFile::parseMovie); this file owns the lifetime side of
+@@ -80,7 +81,11 @@ Result<ByteSpan> OsvFile::sample(std::uint32_t trackId, std::uint32_t index) con
+     // readSample validates the track, the index and that the bytes are
+     // really inside the mapping (a truncated recording has offsets past
+     // the end for its last samples).
+-    return readSample(m_movie, trackId, index);
++    const auto it = m_samples.find({trackId, index});
++    if (it == m_samples.end()) {
++        return Error{ErrorCode::NotFound, "sample was not loaded"};
++    }
++    return ByteSpan(it->second);
+ }
+ 
+ // -----------------------------------------------------------------------------

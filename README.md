@@ -14,6 +14,7 @@ For full documentation on OpenOSV's stitcher, colour pipeline, Premiere Pro / Da
 | `python/CMakeLists.txt` | CMake configuration to build `osvpy.dll` against the OpenCL build outputs. |
 | `python/build_osvpy.ps1` | PowerShell script to build `osvpy.dll` and stage it into `build\vs18-opencl\bin\`. |
 | `build_opencl.ps1` | PowerShell script to build OpenOSV in Release mode with OpenCL + CPU (CUDA, tests, OFX, Premiere, and GUI disabled). |
+| `web/` | OpenOSV in the browser: the parser, geometry and colour set-up as WebAssembly, the pixel kernel as a WebGPU compute shader. Plays `.OSV` and `.LRF` files on the user's device. See [web/README.md](web/README.md). |
 
 ## Building
 
