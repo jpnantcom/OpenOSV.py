@@ -21,6 +21,7 @@ extern "C" {
 
 typedef struct osvpy_handle osvpy_handle;
 typedef struct osvpy_video_handle osvpy_video_handle;
+typedef struct osvpy_eac_handle osvpy_eac_handle;
 
 typedef struct osvpy_info {
     uint32_t frame_count;
@@ -132,6 +133,33 @@ OSVPY_API int osvpy_video_read_rgba8(
  * Close a flat video handle and release decoder resources.
  */
 OSVPY_API void osvpy_video_close(osvpy_video_handle* h);
+
+/**
+ * Open a clip holding one equi-angular cubemap split over two video tracks
+ * (GoPro .360). View axes: +X right, +Y forward, +Z up.
+ */
+OSVPY_API int osvpy_eac_open(const char* path, int threads, osvpy_eac_handle** out);
+
+OSVPY_API int osvpy_eac_get_info(osvpy_eac_handle* h, osvpy_video_info* out);
+
+/**
+ * Like osvpy_render_rgba8. `orientation` is a row-major 3x3 matrix taking
+ * view-space rays into camera space, or null for identity.
+ */
+OSVPY_API int osvpy_eac_render_rgba8(
+    osvpy_eac_handle* h,
+    uint32_t frame_index,
+    int out_w,
+    int out_h,
+    double yaw_deg,
+    double pitch_deg,
+    double roll_deg,
+    double hfov_deg,
+    const double* orientation,
+    uint8_t* out_rgba8,
+    size_t out_bytes);
+
+OSVPY_API void osvpy_eac_close(osvpy_eac_handle* h);
 
 /**
  * Return the last error message on the current thread (never null).

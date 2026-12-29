@@ -28,10 +28,12 @@
 #include "osv/video/DualStreamReader.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -131,6 +133,69 @@ void convert_planar16_to_rgba8_fit(
     }
 }
 
+struct EacSample {
+    float y, cb, cr;
+};
+
+EacSample sample_plane(const osv::video::PlanarFrame16& f, float x, float y) {
+    x = std::clamp(x - 0.5f, 0.0f, static_cast<float>(f.width - 1));
+    y = std::clamp(y - 0.5f, 0.0f, static_cast<float>(f.height - 1));
+    const uint32_t x0 = static_cast<uint32_t>(x), y0 = static_cast<uint32_t>(y);
+    const float fx = x - static_cast<float>(x0), fy = y - static_cast<float>(y0);
+    const float top = f.luma(x0, y0) * (1.0f - fx) + f.luma(x0 + 1, y0) * fx;
+    const float bottom = f.luma(x0, y0 + 1) * (1.0f - fx) + f.luma(x0 + 1, y0 + 1) * fx;
+    return {top * (1.0f - fy) + bottom * fy,
+            static_cast<float>(f.chroma(1, x0 >> 1, y0 >> 1)),
+            static_cast<float>(f.chroma(2, x0 >> 1, y0 >> 1))};
+}
+
+EacSample sample_face(const osv::video::PlanarFrame16& f, int slot, float lx, float ly) {
+    const float size = static_cast<float>(f.height);
+    const float overlap = (static_cast<float>(f.width) - 3.0f * size) * 0.5f;
+    if (slot == 1) {
+        return sample_plane(f, size + overlap + lx, ly);
+    }
+    const float base = slot == 0 ? 0.0f : 2.0f * size + overlap;
+    const float seam = (size + overlap) * 0.5f;
+    if (lx <= seam - overlap) {
+        return sample_plane(f, base + lx, ly);
+    }
+    if (lx >= seam) {
+        return sample_plane(f, base + lx + overlap, ly);
+    }
+    const float w = (lx - (seam - overlap)) / overlap;
+    const EacSample a = sample_plane(f, base + lx, ly);
+    const EacSample b = sample_plane(f, base + lx + overlap, ly);
+    return {a.y + (b.y - a.y) * w, a.cb + (b.cb - a.cb) * w, a.cr + (b.cr - a.cr) * w};
+}
+
+EacSample sample_eac(const osv::video::PlanarFrame16& front, const osv::video::PlanarFrame16& rear,
+                     const osv::Vec3d& d) {
+    const double ax = std::abs(d.x), ay = std::abs(d.y), az = std::abs(d.z);
+    double a = 0.0, b = 0.0;
+    int slot = 1;
+    bool turned = false;
+    if (ay >= ax && ay >= az) {
+        turned = d.y < 0.0;
+        a = d.x / d.y;
+        b = d.z / ay;
+    } else if (ax >= az) {
+        slot = d.x < 0.0 ? 0 : 2;
+        a = (d.x < 0.0 ? d.y : -d.y) / ax;
+        b = d.z / ax;
+    } else {
+        turned = true;
+        slot = d.z > 0.0 ? 2 : 0;
+        a = -d.x / az;
+        b = (d.z > 0.0 ? d.y : -d.y) / az;
+    }
+    const auto& frame = turned ? rear : front;
+    const float size = static_cast<float>(frame.height);
+    const float fx = static_cast<float>((std::atan(a) * (4.0 / osv::kPi) + 1.0) * 0.5) * size;
+    const float fy = static_cast<float>((1.0 - std::atan(b) * (4.0 / osv::kPi)) * 0.5) * size;
+    return turned ? sample_face(frame, slot, size - fy, fx) : sample_face(frame, slot, fx, fy);
+}
+
 }  // namespace
 
 struct osvpy_handle {
@@ -186,6 +251,15 @@ struct osvpy_video_handle {
     bool hasCachedFrame = false;
     uint32_t cachedFrameIndex = 0;
     osv::video::PlanarFrame16 cachedFrame;
+};
+
+struct osvpy_eac_handle {
+    std::mutex mu;
+    std::array<osv::video::HevcStreamDecoder, 2> decoder;
+    std::array<osv::video::PlanarFrame16, 2> frame;
+    std::unique_ptr<osv::ThreadPool> pool;
+    bool hasCachedFrame = false;
+    uint32_t cachedFrameIndex = 0;
 };
 
 extern "C" {
@@ -583,6 +657,167 @@ OSVPY_API int osvpy_video_read_rgba8(
 }
 
 OSVPY_API void osvpy_video_close(osvpy_video_handle* h) {
+    delete h;
+}
+
+OSVPY_API int osvpy_eac_open(const char* path, int threads, osvpy_eac_handle** out) {
+    if (!path || !*path || !out) {
+        set_error("osvpy_eac_open: invalid path or null out pointer");
+        return -1;
+    }
+    *out = nullptr;
+    try {
+        const std::filesystem::path input = std::filesystem::u8path(path);
+        auto fileRes = osv::OsvFile::open(input);
+        if (!fileRes.ok()) {
+            set_error("OsvFile::open failed: " + fileRes.error().message);
+            return -2;
+        }
+        const auto tracks = fileRes.value().tracksOfKind(osv::TrackKind::Video);
+        if (tracks.size() < 2) {
+            set_error("osvpy_eac_open: expected two video tracks");
+            return -3;
+        }
+        osv::video::DecoderOptions decOpt;
+        decOpt.hw = osv::video::HwAccel::Auto;
+        decOpt.threads = threads;
+        decOpt.shareHwDevice = true;
+        decOpt.deferFirstFrame = true;
+        auto h = std::make_unique<osvpy_eac_handle>();
+        for (int i = 0; i < 2; ++i) {
+            auto decRes = osv::video::HevcStreamDecoder::open(input, tracks[i]->trackId, decOpt);
+            if (!decRes.ok()) {
+                set_error("HevcStreamDecoder::open failed: " + decRes.error().message);
+                return -4;
+            }
+            h->decoder[i] = std::move(decRes.value());
+        }
+        h->pool = std::make_unique<osv::ThreadPool>(threads > 0 ? static_cast<unsigned>(threads) : 0u);
+        *out = h.release();
+        return 0;
+    } catch (const std::exception& ex) {
+        set_error(std::string("osvpy_eac_open exception: ") + ex.what());
+        return -99;
+    }
+}
+
+OSVPY_API int osvpy_eac_get_info(osvpy_eac_handle* h, osvpy_video_info* out) {
+    if (!h || !out) {
+        set_error("osvpy_eac_get_info: null argument");
+        return -1;
+    }
+    std::lock_guard<std::mutex> lock(h->mu);
+    std::memset(out, 0, sizeof(*out));
+    const auto& d = h->decoder[0];
+    out->frame_count = std::min(d.frameCount(), h->decoder[1].frameCount());
+    out->fps = d.fps();
+    out->width = d.width();
+    out->height = d.height();
+    copy_str(out->codec, sizeof(out->codec), d.codecName());
+    copy_str(out->hw_accel, sizeof(out->hw_accel), osv::video::hwAccelName(d.activeHw()));
+    return 0;
+}
+
+OSVPY_API int osvpy_eac_render_rgba8(
+    osvpy_eac_handle* h,
+    uint32_t frame_index,
+    int out_w,
+    int out_h,
+    double yaw_deg,
+    double pitch_deg,
+    double roll_deg,
+    double hfov_deg,
+    const double* orientation,
+    uint8_t* out_rgba8,
+    size_t out_bytes) {
+    if (!h || !out_rgba8 || out_w <= 0 || out_h <= 0) {
+        set_error("osvpy_eac_render_rgba8: invalid arguments");
+        return -1;
+    }
+    if (out_bytes < static_cast<size_t>(out_w) * static_cast<size_t>(out_h) * 4u) {
+        set_error("osvpy_eac_render_rgba8: output buffer too small");
+        return -2;
+    }
+    try {
+        std::lock_guard<std::mutex> lock(h->mu);
+        const uint32_t count = std::min(h->decoder[0].frameCount(), h->decoder[1].frameCount());
+        const uint32_t index = std::min(frame_index, count > 0 ? count - 1u : 0u);
+        if (!h->hasCachedFrame || h->cachedFrameIndex != index) {
+            auto second = std::async(std::launch::async, [h, index] { return h->decoder[1].decodeFrame(index); });
+            auto first = h->decoder[0].decodeFrame(index);
+            auto other = second.get();
+            if (!first.ok() || !other.ok()) {
+                set_error("HevcStreamDecoder::decodeFrame failed: " +
+                          (first.ok() ? other.error().message : first.error().message));
+                return -3;
+            }
+            h->frame[0] = std::move(first.value());
+            h->frame[1] = std::move(other.value());
+            h->cachedFrameIndex = index;
+            h->hasCachedFrame = true;
+        }
+
+        osv::geom::VirtualCamera cam;
+        cam.projection = osv::geom::Projection::Rectilinear;
+        cam.w = out_w;
+        cam.h = out_h;
+        cam.yawDeg = yaw_deg;
+        cam.pitchDeg = pitch_deg;
+        cam.rollDeg = roll_deg;
+        cam.hfovDeg = hfov_deg;
+        if (!cam.isValid()) {
+            set_error("osvpy_eac_render_rgba8: invalid camera");
+            return -4;
+        }
+        osv::Mat3d mount;
+        if (orientation) {
+            std::copy(orientation, orientation + 9, mount.m);
+        }
+        const osv::Mat3d rot = mount * cam.rotation();
+        const double sourcePerOutput =
+            (static_cast<double>(h->frame[0].height) / 90.0) * (hfov_deg / static_cast<double>(out_w));
+        const int n = std::clamp(static_cast<int>(std::lround(sourcePerOutput)), 1, 3);
+        const bool narrow = h->frame[0].narrowRange;
+        const float inv_y = narrow ? (1.0f / 876.0f) : (1.0f / 1023.0f);
+        const float inv_c = narrow ? (1.0f / 896.0f) : (1.0f / 1023.0f);
+        const float y_off = narrow ? 64.0f : 0.0f;
+
+        const auto status = h->pool->parallelRows(static_cast<size_t>(out_h), 4, [&](size_t row) {
+            uint8_t* dst = out_rgba8 + row * static_cast<size_t>(out_w) * 4u;
+            for (int x = 0; x < out_w; ++x) {
+                EacSample sum{0.0f, 0.0f, 0.0f};
+                for (int sy = 0; sy < n; ++sy) {
+                    for (int sx = 0; sx < n; ++sx) {
+                        osv::Vec3d view;
+                        cam.pixelToRay(x + (sx + 0.5) / n - 0.5, static_cast<double>(row) + (sy + 0.5) / n - 0.5, view);
+                        const EacSample s = sample_eac(h->frame[0], h->frame[1], rot * view);
+                        sum.y += s.y;
+                        sum.cb += s.cb;
+                        sum.cr += s.cr;
+                    }
+                }
+                const float k = 1.0f / static_cast<float>(n * n);
+                const float Y = (sum.y * k - y_off) * inv_y;
+                const float Cb = (sum.cb * k - 512.0f) * inv_c;
+                const float Cr = (sum.cr * k - 512.0f) * inv_c;
+                dst[x * 4 + 0] = f32_to_u8(Y + 1.5748f * Cr);
+                dst[x * 4 + 1] = f32_to_u8(Y - 0.187324f * Cb - 0.468124f * Cr);
+                dst[x * 4 + 2] = f32_to_u8(Y + 1.8556f * Cb);
+                dst[x * 4 + 3] = 255u;
+            }
+        });
+        if (!status.ok()) {
+            set_error("osvpy_eac_render_rgba8: " + status.error().message);
+            return -5;
+        }
+        return 0;
+    } catch (const std::exception& ex) {
+        set_error(std::string("osvpy_eac_render_rgba8 exception: ") + ex.what());
+        return -99;
+    }
+}
+
+OSVPY_API void osvpy_eac_close(osvpy_eac_handle* h) {
     delete h;
 }
 
